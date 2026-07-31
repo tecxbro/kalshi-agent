@@ -31,7 +31,7 @@
     "@anthropic-ai/sdk": "^0.39.0",
     "dotenv": "^17.2.3",
     "express": "^4.21.0",
-    "spectrum-ts": "12.7.0"
+    "spectrum-ts": "11.2.0"
   },
   "devDependencies": {
     "@types/express": "^5.0.0",
