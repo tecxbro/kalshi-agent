@@ -1,0 +1,78 @@
+name: Finalize Photon migration
+
+on:
+  push:
+    branches:
+      - testing
+
+permissions:
+  contents: write
+
+jobs:
+  finalize:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out testing branch
+        uses: actions/checkout@v4
+        with:
+          ref: testing
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Finish provider-only source changes
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+
+          client = Path('src/claude/client.ts')
+          text = client.read_text()
+          old = 'Built on the Linq messaging platform (linqapp.com), which bridges iMessage and RCS to your backend.'
+          new = 'Built on Photon Spectrum (photon.codes/spectrum), which connects iMessage, SMS, and RCS to your backend.'
+          if old not in text:
+              raise SystemExit('Expected Linq system-prompt text was not found')
+          client.write_text(text.replace(old, new, 1))
+
+          test_file = Path('src/photon/client.test.ts')
+          test_text = test_file.read_text().replace(
+              "maps every Linq effect alias to Photon",
+              "maps every source effect alias to Photon",
+          )
+          test_file.write_text(test_text)
+          PY
+          rm -rf src/linq src/webhook
+
+      - name: Generate exact npm lockfile
+        run: npm install --package-lock-only --ignore-scripts
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Run provider tests
+        run: npm test
+
+      - name: Build TypeScript
+        run: npm run build
+
+      - name: Verify exact Spectrum version
+        run: npm ls spectrum-ts --depth=0
+
+      - name: Verify active Linq integration is removed
+        shell: bash
+        run: |
+          ! grep -R -n -E 'LINQ_|api\.linqapp\.com|createWebhookHandler|from .*/linq/client' src .env.example README.md
+
+      - name: Commit verified migration
+        shell: bash
+        run: |
+          rm .github/workflows/finalize-photon-migration.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Switch Kalshi agent to Photon Spectrum"
+          git push origin testing
