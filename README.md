@@ -1,153 +1,159 @@
 # Kalshi Agent
 
-A prediction market trading agent for [Kalshi](https://kalshi.com), accessible via iMessage. Built on [Linq Blue](https://linqapp.com) and powered by Claude (Anthropic).
+A prediction market trading agent for [Kalshi](https://kalshi.com), accessible via iMessage through [Photon Spectrum](https://photon.codes/spectrum) and powered by Claude (Anthropic).
 
 ![Demo Screenshot](public/images/kalshi-demo.png)
 
 ## What it does
 
 - **Trade via text** — buy, sell, and cancel orders on Kalshi through iMessage
-- **Search & analyze markets** — browse trending markets, check prices, volume, and orderbook depth
+- **Search and analyze markets** — browse trending markets, check prices, volume, and orderbook depth
 - **Portfolio tracking** — check balance, positions, and P&L with a text
-- **Multi-user onboarding** — each user connects their own Kalshi account via a magic link, no shared credentials
+- **Multi-user onboarding** — each user connects their own Kalshi account through a magic link
+- **Native messaging** — replies, tapbacks, effects, typing indicators, read state, group names, and attachments through Photon
 
 ## Architecture
 
-```
-User ──iMessage──▶ Linq Blue ──webhook──▶ kalshi-agent ──▶ Claude (Anthropic)
-                                              │                    │
-                                              │     ◀── tools ◀────┘
-                                              │     (market search,
-                                              │      trading, web
-                                              │      search)
-                                              │                    │
-                                              ▼                    ▼
-User ◀─iMessage── Linq Blue ◀───API──── Response          Kalshi API
+```text
+User ──iMessage/SMS/RCS──▶ Photon Spectrum ──stream──▶ kalshi-agent ──▶ Claude
+                                                        │                │
+                                                        │   ◀── tools ◀──┘
+                                                        │   (markets,
+                                                        │    trading,
+                                                        │    web search)
+                                                        │                │
+                                                        ▼                ▼
+User ◀──────────── Photon Spectrum ◀──── response     Kalshi API
 ```
 
-## Quick Start
+The Express server remains responsible for health checks, static assets, and Kalshi credential onboarding. Spectrum owns messaging transport and reconnect behavior.
+
+## Quick start
 
 ### Prerequisites
 
-- [Node.js](https://nodejs.org) 20+
-- [ngrok](https://ngrok.com) (for local development)
-- [Linq Blue](https://linqapp.com) account (free sandbox)
-- [Kalshi](https://kalshi.com) account with API access
-- [Anthropic](https://console.anthropic.com) API key
+- Node.js 20+
+- A Photon Spectrum project with an iMessage line
+- A Kalshi account with API access
+- An Anthropic API key
+- ngrok or another public URL for local onboarding and temporary attachment delivery
 
 ### Setup
 
 ```bash
-# Clone the repo
 git clone https://github.com/linq-team/kalshi-agent.git
 cd kalshi-agent
-
-# Install dependencies
 npm install
-
-# Copy environment template
 cp .env.example .env
 ```
 
-Edit `.env` and fill in your keys. At minimum you need:
+Fill in these required values:
 
-- `ANTHROPIC_API_KEY` — from [console.anthropic.com](https://console.anthropic.com)
-- `LINQ_API_TOKEN` — from your Linq Blue dashboard
-- `LINQ_AGENT_BOT_NUMBERS` — your Linq Blue phone number
+- `ANTHROPIC_API_KEY`
+- `PHOTON_PROJECT_ID`
+- `PHOTON_PROJECT_SECRET`
+- `PHOTON_AGENT_BOT_NUMBERS`
+- `BASE_URL`
+- `CREDENTIAL_ENCRYPTION_KEY`
 
-Generate an encryption key for credential storage:
+Generate the encryption key with:
 
 ```bash
 node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ```
 
-Paste the output into `CREDENTIAL_ENCRYPTION_KEY` in your `.env`.
-
 ### Run
 
 ```bash
-# Start the dev server
 npm run dev
+```
 
-# In another terminal, expose via ngrok
+For local onboarding and image analysis, expose the Express server and set `BASE_URL` to the public URL:
+
+```bash
 ngrok http 3000
 ```
 
-Copy the ngrok URL and set it as your webhook URL in the [Linq Blue dashboard](https://linqapp.com). Then text your Linq Blue number — you'll get a magic link to connect your Kalshi account, and you're trading.
+No messaging webhook needs to be configured. The process connects to Photon Spectrum using the project credentials and consumes the message stream directly.
 
-## Environment Variables
+## Environment variables
 
 | Variable | Required | Description |
-|----------|----------|-------------|
+|---|---:|---|
 | `ANTHROPIC_API_KEY` | Yes | Claude API key |
-| `LINQ_API_TOKEN` | Yes | Linq Blue partner token |
-| `LINQ_AGENT_BOT_NUMBERS` | Yes | Your Linq Blue phone number(s), comma-separated |
-| `BASE_URL` | Yes | Public URL for magic link generation (e.g. your ngrok URL) |
-| `CREDENTIAL_ENCRYPTION_KEY` | Yes | 64 hex chars for encrypting stored Kalshi credentials |
-| `KALSHI_API_KEY_ID` | No | Default Kalshi API key ID (for public market data before users onboard) |
-| `KALSHI_PRIVATE_KEY_PATH` | No | Path to default Kalshi private key `.pem` |
-| `PORT` | No | Server port (default: 3000) |
-| `NODE_ENV` | No | Set to `production` for HTTPS enforcement |
-| `ALLOWED_SENDERS` | No | Lock to specific phone numbers during dev, comma-separated |
-| `IGNORED_SENDERS` | No | Phone numbers to ignore, comma-separated |
+| `PHOTON_PROJECT_ID` | Yes | Photon Spectrum project ID |
+| `PHOTON_PROJECT_SECRET` | Yes | Photon Spectrum project secret |
+| `PHOTON_AGENT_BOT_NUMBERS` | Yes | Allowed receiving line or lines, comma-separated |
+| `BASE_URL` | Yes | Public URL for magic links and short-lived media delivery |
+| `CREDENTIAL_ENCRYPTION_KEY` | Yes | 64 hex characters used to encrypt Kalshi credentials |
+| `PHOTON_MEDIA_BASE_URL` | No | Separate public origin for temporary media URLs |
+| `KALSHI_API_KEY_ID` | No | Default Kalshi API key ID for public market data |
+| `KALSHI_PRIVATE_KEY_PATH` | No | Path to the default private key PEM |
+| `PORT` | No | Express port, default `3000` |
+| `NODE_ENV` | No | Use `production` to enable HTTPS enforcement |
+| `ALLOWED_SENDERS` | No | Development allowlist, comma-separated |
+| `IGNORED_SENDERS` | No | Sender blocklist, comma-separated |
 
 ## How it works
 
-1. User texts the Linq Blue number via iMessage
-2. Linq Blue sends a webhook to your server
-3. If the user hasn't onboarded, they get a magic link to connect their Kalshi account
-4. The agent sends the message to Claude with Kalshi tools available
-5. Claude can search markets, check prices, place trades, view portfolio — all via tool use
-6. The response is sent back through Linq Blue as iMessage(s)
+1. Photon Spectrum delivers an incoming message to the application stream.
+2. The agent filters the receiving line and sender, deduplicates the event, marks it read, and starts typing.
+3. Images and audio are read through Spectrum. Images are exposed through short-lived tokenized URLs for Claude vision.
+4. A new user receives a magic link to connect a Kalshi API key and private key.
+5. Claude can search markets, inspect prices, place trades, and read the user's portfolio through Kalshi tools.
+6. The response is sent back into the originating Spectrum space and line with optional replies, reactions, effects, or a group rename.
+7. Typing is cleared automatically after success, early return, or failure.
 
-### Everything runs locally
+### Application state
 
-There is no remote database or external auth service. Everything lives on your machine (or your single deployment):
+The application does not use a remote database:
 
-- **User credentials** — Kalshi API keys are encrypted with AES-256-GCM and stored in-memory on the server process. They exist only in RAM and are lost on restart.
-- **Conversation history** — kept in-memory per chat with a 1-hour TTL. No persistence layer needed.
-- **User profiles** — names and facts Claude learns about users are stored in-memory on the server.
-- **Onboarding** — when a new user texts the bot, they receive a magic link pointing to your server's `/auth/setup` page. They paste their Kalshi API key ID and private key into the form, which submits directly to your server. Credentials never leave your infrastructure.
+- **Kalshi credentials** are encrypted with AES-256-GCM and kept in process memory. They are lost when the process restarts.
+- **Conversation history** is kept in memory per Photon space with a one-hour TTL.
+- **User profiles** are kept in memory by sender handle.
+- **Temporary media** is stored in memory for ten minutes behind unguessable URLs.
+- **Messaging transport** is provided by Photon Spectrum.
 
-## Project Structure
+A restart therefore requires users to reconnect their Kalshi credentials, matching the original application's local-first storage behavior.
 
-```
+## Project structure
+
+```text
 src/
-├── index.ts              # Express server, webhook handler, main flow
-├── auth/                 # Magic link onboarding, credential encryption
-│   ├── routes.ts         # /auth/setup page and credential submission
-│   ├── encryption.ts     # AES-256-GCM credential encryption
-│   ├── magicLink.ts      # Token generation and verification
-│   ├── db.ts             # In-memory user store
-│   └── userContext.ts    # Load decrypted credentials per request
+├── index.ts              # Express server and main agent flow
+├── auth/                 # Magic-link onboarding and credential encryption
 ├── claude/
-│   └── client.ts         # Claude API, system prompt, Kalshi tools
-├── kalshi/
-│   ├── client.ts         # Full Kalshi REST API client
-│   ├── signing.ts        # RSA-PSS request signing
-│   └── types.ts          # Kalshi API type definitions
-├── linq/
-│   └── client.ts         # Linq Blue API (send messages, reactions, effects)
+│   └── client.ts         # Claude API, system prompt, and Kalshi tools
+├── kalshi/               # Kalshi REST API client and signing
+├── photon/
+│   ├── client.ts         # Spectrum connection, routing, media, reactions, effects
+│   └── client.test.ts    # Provider mapping tests
 ├── state/
-│   └── conversation.ts   # Conversation history and user profiles (in-memory)
-├── utils/
-│   └── redact.ts         # Phone number redaction for logs
-└── webhook/
-    ├── handler.ts        # Webhook processing and phone filtering
-    └── types.ts          # Webhook event types
+│   └── conversation.ts   # In-memory history and user profiles
+└── utils/
+    └── redact.ts         # Phone-number redaction for logs
 ```
 
 ## Commands
 
-Users can text these commands:
-
 | Command | Description |
-|---------|-------------|
+|---|---|
 | `/clear` | Reset conversation history |
 | `/forget me` | Erase everything Kai knows about you |
 | `/help` | Show available commands |
 | `/portfolio` | Quick portfolio check |
-| `/markets` | Trending/active markets |
+| `/markets` | Trending and active markets |
+
+## Verification
+
+```bash
+npm ci
+npm test
+npm run build
+npm ls spectrum-ts --depth=0
+```
+
+Live provider verification should cover iMessage text, media, replies, all mapped effects, standard and custom reactions, read state, typing cleanup, contact sharing, group rename, receiving-line routing, SMS, and RCS.
 
 ## Deployment
 
@@ -158,15 +164,15 @@ docker build -t kalshi-agent .
 docker run -p 3000:3000 --env-file .env kalshi-agent
 ```
 
-### Railway / Fly.io
+### Railway or Fly.io
 
-Set your environment variables in the platform dashboard and deploy. The included `Dockerfile` and `Procfile` handle the rest. Set `BASE_URL` to your deployment URL for magic links to work.
+Set all required environment variables and deploy. Set `BASE_URL` to the public deployment URL. The included `Dockerfile` and `Procfile` start the compiled application.
 
 ## Built with
 
-- [Linq Blue](https://linqapp.com) — iMessage/RCS API
-- [Claude](https://anthropic.com) (Anthropic) — AI reasoning and tool use
-- [Kalshi API](https://kalshi.com) — prediction market trading
+- Photon Spectrum — iMessage, SMS, and RCS transport
+- Claude by Anthropic — reasoning and tool use
+- Kalshi API — prediction-market data and trading
 
 ## License
 
