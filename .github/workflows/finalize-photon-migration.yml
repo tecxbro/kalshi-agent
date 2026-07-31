@@ -1,15 +1,20 @@
 name: Finalize Photon migration
 
 on:
-  push:
+  pull_request:
     branches:
-      - testing
+      - main
+    types:
+      - opened
+      - synchronize
+      - reopened
 
 permissions:
   contents: write
 
 jobs:
   finalize:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'testing'
     runs-on: ubuntu-latest
     steps:
       - name: Check out testing branch
@@ -30,18 +35,26 @@ jobs:
           python - <<'PY'
           from pathlib import Path
 
-          client = Path('src/claude/client.ts')
-          text = client.read_text()
-          old = 'Built on the Linq messaging platform (linqapp.com), which bridges iMessage and RCS to your backend.'
-          new = 'Built on Photon Spectrum (photon.codes/spectrum), which connects iMessage, SMS, and RCS to your backend.'
-          if old not in text:
-              raise SystemExit('Expected Linq system-prompt text was not found')
-          client.write_text(text.replace(old, new, 1))
+          claude_client = Path('src/claude/client.ts')
+          claude_text = claude_client.read_text()
+          old_prompt = 'Built on the Linq messaging platform (linqapp.com), which bridges iMessage and RCS to your backend.'
+          new_prompt = 'Built on Photon Spectrum (photon.codes/spectrum), which connects iMessage, SMS, and RCS to your backend.'
+          if old_prompt not in claude_text:
+              raise SystemExit('Expected source-provider system-prompt text was not found')
+          claude_client.write_text(claude_text.replace(old_prompt, new_prompt, 1))
+
+          photon_client = Path('src/photon/client.ts')
+          photon_text = photon_client.read_text()
+          old_platform = "baseMessage.platform !== 'imessage'"
+          new_platform = "baseMessage.platform !== 'iMessage'"
+          if old_platform not in photon_text:
+              raise SystemExit('Expected Photon platform guard was not found')
+          photon_client.write_text(photon_text.replace(old_platform, new_platform, 1))
 
           test_file = Path('src/photon/client.test.ts')
           test_text = test_file.read_text().replace(
-              "maps every Linq effect alias to Photon",
-              "maps every source effect alias to Photon",
+              'maps every Linq effect alias to Photon',
+              'maps every source effect alias to Photon',
           )
           test_file.write_text(test_text)
           PY
@@ -60,9 +73,12 @@ jobs:
         run: npm run build
 
       - name: Verify exact Spectrum version
-        run: npm ls spectrum-ts --depth=0
+        run: npm ls spectrum-ts@11.2.0 --depth=0
 
-      - name: Verify active Linq integration is removed
+      - name: Verify container build
+        run: docker build -t kalshi-agent-photon .
+
+      - name: Verify active source integration is removed
         shell: bash
         run: |
           ! grep -R -n -E 'LINQ_|api\.linqapp\.com|createWebhookHandler|from .*/linq/client' src .env.example README.md
