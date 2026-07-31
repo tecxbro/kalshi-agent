@@ -1,11 +1,18 @@
 import 'dotenv/config';
 import path from 'node:path';
 import express from 'express';
-import { createWebhookHandler } from './webhook/handler.js';
-import { sendMessage, markAsRead, startTyping, sendReaction, shareContactCard, getChat, renameGroupChat } from './linq/client.js';
 import { chat, getGroupChatAction, getTextForEffect } from './claude/client.js';
 import { getUserProfile, addMessage } from './state/conversation.js';
-import { authRoutes, getUser, createUser, loadUserContext, generateMagicLink, buildOnboardingMessage, consumeJustOnboarded } from './auth/index.js';
+import {
+  authRoutes,
+  getUser,
+  createUser,
+  loadUserContext,
+  generateMagicLink,
+  buildOnboardingMessage,
+  consumeJustOnboarded,
+} from './auth/index.js';
+import { servePhotonMedia, startPhotonAgent, type PhotonMessageContext } from './photon/client.js';
 import { redactPhone } from './utils/redact.js';
 
 // Clean up LLM response formatting quirks before sending
@@ -31,7 +38,7 @@ const chatMessageCount = new Map<string, number>();
 const CONTACT_CARD_INTERVAL = 5; // Share every N messages
 
 const app = express();
-const PORT = process.env.PORT || 3000;
+const PORT = Number(process.env.PORT || 3000);
 
 // Parse JSON bodies (cap at 50KB to prevent abuse — PEM keys are ~2KB)
 app.use(express.json({ limit: '50kb' }));
@@ -60,6 +67,9 @@ if (process.env.NODE_ENV === 'production') {
   });
 }
 
+// Short-lived, tokenized media URLs allow Claude to retrieve Photon attachments.
+app.get('/photon-media/:token', servePhotonMedia);
+
 // Serve static assets (fonts, images) — public/ lives at project root
 app.use(express.static(path.join(process.cwd(), 'public')));
 
@@ -68,38 +78,50 @@ app.use(authRoutes);
 
 // Health check
 app.get('/health', (_req, res) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+  res.json({ status: 'ok', provider: 'photon', timestamp: new Date().toISOString() });
 });
 
-// Webhook endpoint for Linq Blue
-app.post(
-  '/webhook',
-  createWebhookHandler(async (chatId, from, text, messageId, images, audio, incomingEffect, incomingReplyTo, service) => {
-    const start = Date.now();
-    console.log(`[main] Processing message from ${redactPhone(from)}`);
+async function handlePhotonMessage(context: PhotonMessageContext): Promise<void> {
+  const {
+    chatId,
+    from,
+    text,
+    messageId,
+    images,
+    audio,
+    incomingEffect,
+    incomingReplyTo,
+    service,
+    isGroupChat,
+    participantNames,
+    chatName,
+  } = context;
 
-    // Track message count for this chat
-    const count = (chatMessageCount.get(chatId) || 0) + 1;
-    chatMessageCount.set(chatId, count);
+  const start = Date.now();
+  console.log(`[main] Processing Photon message from ${redactPhone(from)}`);
 
-    // Share contact card on first message or every N messages
-    const shouldShareContact = count === 1 || count % CONTACT_CARD_INTERVAL === 0;
+  // Track message count for this chat
+  const count = (chatMessageCount.get(chatId) || 0) + 1;
+  chatMessageCount.set(chatId, count);
 
-    // Mark as read, start typing, get chat info, and fetch user profile in parallel
-    const parallelTasks: Promise<unknown>[] = [markAsRead(chatId), startTyping(chatId), getChat(chatId), getUserProfile(from)];
+  // Share contact card on first message or every N messages
+  const shouldShareContact = count === 1 || count % CONTACT_CARD_INTERVAL === 0;
+
+  await context.markAsRead();
+
+  // Photon owns the typing lifecycle and guarantees cleanup on returns/errors.
+  await context.responding(async () => {
+    const parallelTasks: Promise<unknown>[] = [getUserProfile(from)];
     if (shouldShareContact) {
       console.log(`[main] Sharing contact card (message #${count})`);
-      parallelTasks.push(shareContactCard(chatId));
+      parallelTasks.push(context.shareContactCard());
     }
-    const [, , chatInfo, senderProfile] = await Promise.all(parallelTasks) as [void, void, Awaited<ReturnType<typeof getChat>>, Awaited<ReturnType<typeof getUserProfile>>];
-    console.log(`[timing] markAsRead+startTyping+getChat+getProfile${shouldShareContact ? '+shareContact' : ''}: ${Date.now() - start}ms`);
+
+    const [senderProfile] = await Promise.all(parallelTasks) as [Awaited<ReturnType<typeof getUserProfile>>];
+    console.log(`[timing] markAsRead+getProfile${shouldShareContact ? '+shareContact' : ''}: ${Date.now() - start}ms`);
     if (senderProfile?.name) {
       console.log(`[main] Known user: ${senderProfile.name} (${senderProfile.facts.length} facts)`);
     }
-
-    // Determine if this is a group chat (more than 2 participants)
-    const isGroupChat = chatInfo.handles.length > 2;
-    const participantNames = chatInfo.handles.map(h => h.handle);
 
     // ── Auth check: ensure user has Kalshi credentials ──────────────────
     const userCtx = loadUserContext(from);
@@ -116,9 +138,9 @@ app.post(
       const onboardingText = buildOnboardingMessage(magicLink);
 
       // Split on --- and send as multiple messages (same pattern as normal responses)
-      const parts = onboardingText.split('---').map(m => m.trim()).filter(m => m.length > 0);
+      const parts = onboardingText.split('---').map(message => message.trim()).filter(Boolean);
       for (let i = 0; i < parts.length; i++) {
-        await sendMessage(chatId, parts[i]);
+        await context.sendMessage(parts[i]);
         if (i < parts.length - 1) {
           await new Promise(resolve => setTimeout(resolve, 500));
         }
@@ -127,25 +149,24 @@ app.post(
       return;
     }
 
-    // In group chats, check if Claude should respond, react, or ignore
-    // Always respond to voice memos/images - someone sending media is clearly trying to communicate
+    // In group chats, check if Claude should respond, react, or ignore.
+    // Always respond to voice memos/images — media is clearly directed input.
     if (isGroupChat && audio.length === 0 && images.length === 0) {
       const { action, reaction: quickReaction } = await getGroupChatAction(text, from, chatId);
 
       if (action === 'ignore') {
-        console.log(`[main] Ignoring group chat message`);
+        console.log('[main] Ignoring group chat message');
         return;
       }
 
       if (action === 'react') {
-        // Just send a reaction, no full response needed
         if (quickReaction) {
-          await sendReaction(messageId, quickReaction);
+          await context.sendReaction(quickReaction);
           console.log(`[timing] quick reaction: ${Date.now() - start}ms`);
 
-          // Save to conversation history so Claude knows what happened (include sender for group chats)
+          // Save to conversation history so Claude knows what happened.
           await addMessage(chatId, 'user', text, from);
-          const reactionDisplay = quickReaction.type === 'custom' ? (quickReaction as { type: 'custom'; emoji: string }).emoji : quickReaction.type;
+          const reactionDisplay = quickReaction.type === 'custom' ? quickReaction.emoji : quickReaction.type;
           await addMessage(chatId, 'assistant', `[reacted with ${reactionDisplay}]`);
 
           console.log(`[main] Reacted to ${redactPhone(from)} with ${reactionDisplay}`);
@@ -153,9 +174,9 @@ app.post(
         return;
       }
 
-      console.log(`[main] Claude should respond to this group message`);
+      console.log('[main] Claude should respond to this group message');
     } else if (isGroupChat) {
-      console.log(`[main] Responding to group media (skipping classifier)`);
+      console.log('[main] Responding to group media (skipping classifier)');
     }
 
     // Check if user just completed onboarding (one-shot flag)
@@ -164,11 +185,17 @@ app.post(
       console.log(`[main] User ${redactPhone(from)} just completed onboarding — injecting context`);
     }
 
-    // Get Claude's response (typing indicator shows while this runs)
-    const { text: responseText, reaction, effect, renameChat, rememberedUser } = await chat(chatId, text, images, audio, {
+    // Get Claude's response while Photon maintains the typing indicator.
+    const {
+      text: responseText,
+      reaction,
+      effect,
+      renameChat,
+      rememberedUser,
+    } = await chat(chatId, text, images, audio, {
       isGroupChat,
       participantNames,
-      chatName: chatInfo.display_name,
+      chatName,
       incomingEffect,
       senderHandle: from,
       senderProfile,
@@ -181,90 +208,123 @@ app.post(
 
     // Send reaction if Claude wants to
     if (reaction) {
-      await sendReaction(messageId, reaction);
+      await context.sendReaction(reaction);
       console.log(`[timing] reaction: ${Date.now() - start}ms`);
     }
 
     // Rename group chat if Claude wants to
     if (renameChat && isGroupChat) {
-      await renameGroupChat(chatId, renameChat);
+      await context.renameGroupChat(renameChat);
       console.log(`[timing] renameChat: ${Date.now() - start}ms`);
     }
 
     // Send text response if there is one (with optional effect)
-    // If Claude chose an effect but no text, get text from Haiku
     let finalText = responseText;
     if (!finalText && effect) {
-      console.log(`[main] Claude sent effect without text, getting message from Haiku...`);
+      console.log('[main] Claude sent effect without text, getting follow-up message...');
       finalText = await getTextForEffect(effect.name);
       console.log(`[timing] effect text followup: ${Date.now() - start}ms`);
     }
 
-    // If Claude renamed chat but didn't send text, add a simple acknowledgment (group chats only)
+    // If Claude renamed chat but didn't send text, add a simple acknowledgment.
     if (!finalText && renameChat && isGroupChat) {
-      console.log(`[main] Claude renamed chat without text, adding acknowledgment`);
+      console.log('[main] Claude renamed chat without text, adding acknowledgment');
       finalText = `renamed the chat to "${renameChat}" 😎`;
     }
 
-    // If Claude used remember_user without text, just log it - no automatic acknowledgments
-    // Claude should write its own response if it wants to acknowledge learning something
+    // Claude should write its own response if it wants to acknowledge learning something.
     if (!finalText && rememberedUser) {
-      console.log(`[main] Claude saved user info without text response (no auto-ack)`);
+      console.log('[main] Claude saved user info without text response (no auto-ack)');
     }
 
     if (finalText) {
-      // Split into multiple messages first, then clean each one
-      // (must split before cleaning, or the --- delimiter gets mangled)
-      const messages = finalText.split('---').map(m => cleanResponse(m)).filter(m => m.length > 0);
-
-      // If the incoming message was a reply, continue the thread by replying to that message
-      const replyTo = incomingReplyTo ? { message_id: messageId } : undefined;
+      // Split before cleaning so the --- delimiter remains available.
+      const messages = finalText.split('---').map(cleanResponse).filter(Boolean);
 
       if (messages.length > 0) {
         for (let i = 0; i < messages.length; i++) {
           const isLastMessage = i === messages.length - 1;
           const messageEffect = isLastMessage ? effect ?? undefined : undefined;
-          const messageReplyTo = (i === 0) ? replyTo : undefined;
+          const replyToIncoming = i === 0 && incomingReplyTo;
 
-          await sendMessage(chatId, messages[i], messageEffect, messageReplyTo);
+          await context.sendMessage(messages[i], messageEffect, replyToIncoming);
 
           // Add a natural delay between messages (except after the last one)
           if (!isLastMessage) {
-            const delay = 400 + Math.random() * 400; // 400-800ms feels natural
+            const delay = 400 + Math.random() * 400;
             await new Promise(resolve => setTimeout(resolve, delay));
           }
         }
         console.log(`[timing] sendMessage (${messages.length} text msg${messages.length !== 1 ? 's' : ''}): ${Date.now() - start}ms`);
       }
 
-      const extras = [effect && 'effect', replyTo && 'thread'].filter(Boolean).join(', ');
+      const extras = [effect && 'effect', incomingReplyTo && 'thread'].filter(Boolean).join(', ');
       console.log(`[timing] total: ${Date.now() - start}ms (${extras || 'text only'})`);
     } else if (reaction) {
-      // Reaction-only response - already saved to conversation history by chat()
-      console.log(`[main] Reaction-only response (saved to history for context)`);
+      console.log('[main] Reaction-only response (saved to history for context)');
     }
 
-    console.log(`[main] Reply sent to ${redactPhone(from)}`);
-  })
-);
+    console.log(`[main] Reply sent to ${redactPhone(from)} for message ${messageId}`);
+  });
+}
 
-// Start server
-app.listen(PORT, () => {
-  console.log(`
+async function main(): Promise<void> {
+  const server = app.listen(PORT, () => {
+    console.log(`
 ╔═══════════════════════════════════════════════════════╗
 ║         Kai — Kalshi Trading Agent                    ║
 ╠═══════════════════════════════════════════════════════╣
 ║  Server running on http://localhost:${PORT}              ║
 ║                                                       ║
+║  Messaging: Photon Spectrum                           ║
+║                                                       ║
 ║  Endpoints:                                           ║
-║    POST /webhook       - Linq Blue webhook receiver   ║
 ║    GET  /health        - Health check                 ║
 ║    GET  /auth/setup    - Onboarding page              ║
 ║                                                       ║
-║  Next steps:                                          ║
-║    1. Run: ngrok http ${PORT}                            ║
-║    2. Configure webhook URL in Linq Blue              ║
-║    3. Text your Linq Blue number!                     ║
+║  Photon messages are received through Spectrum.      ║
 ╚═══════════════════════════════════════════════════════╝
-  `);
+    `);
+  });
+
+  let photonAgent: Awaited<ReturnType<typeof startPhotonAgent>>;
+  try {
+    photonAgent = await startPhotonAgent(handlePhotonMessage);
+    console.log('[photon] Spectrum connected and listening for messages');
+  } catch (error) {
+    console.error('[photon] Failed to start Spectrum:', error);
+    server.close();
+    throw error;
+  }
+
+  let shuttingDown = false;
+  async function shutdown(signal: string): Promise<void> {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[main] ${signal} received, shutting down`);
+
+    try {
+      await photonAgent.stop();
+    } finally {
+      await new Promise<void>((resolve, reject) => {
+        server.close(error => error ? reject(error) : resolve());
+      });
+    }
+  }
+
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.on(signal, () => {
+      shutdown(signal)
+        .then(() => process.exit(0))
+        .catch(error => {
+          console.error('[main] Shutdown failed:', error);
+          process.exit(1);
+        });
+    });
+  }
+}
+
+main().catch(error => {
+  console.error('[main] Fatal startup error:', error);
+  process.exit(1);
 });

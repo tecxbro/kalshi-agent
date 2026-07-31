@@ -1,7 +1,7 @@
 {
   "name": "kalshi-agent",
   "version": "1.0.0",
-  "description": "A prediction market trading agent for Kalshi, accessible via iMessage. Built on Linq Blue.",
+  "description": "A prediction market trading agent for Kalshi, accessible via iMessage through Photon Spectrum.",
   "main": "dist/index.js",
   "author": "Linq Technologies Incorporated",
   "license": "MIT",
@@ -10,7 +10,8 @@
     "url": "https://github.com/linq-team/kalshi-agent.git"
   },
   "keywords": [
-    "linq",
+    "photon",
+    "spectrum",
     "kalshi",
     "prediction-markets",
     "trading",
@@ -23,12 +24,14 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
+    "test": "tsx --test src/photon/client.test.ts",
     "start": "node dist/index.js"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.39.0",
     "dotenv": "^17.2.3",
-    "express": "^4.21.0"
+    "express": "^4.21.0",
+    "spectrum-ts": "11.2.0"
   },
   "devDependencies": {
     "@types/express": "^5.0.0",
